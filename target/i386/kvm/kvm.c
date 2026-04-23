@@ -6148,15 +6148,26 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
             break;
         }
         break;
-    case KVM_EXIT_TDX_GET_QUOTE:
-        ret = tdx_handle_get_quote(cpu, run);
+    case KVM_EXIT_TDX:
+        switch (run->tdx.nr) {
+        case 0x10002: /* TDVMCALL_GET_QUOTE */
+            ret = tdx_handle_get_quote(cpu, run);
+            break;
+        case 0x10004: /* TDVMCALL_SETUP_EVENT_NOTIFY_INTERRUPT */
+            ret = tdx_handle_setup_event_notify(cpu, run);
+            break;
+        case 0x10000: /* TDVMCALL_GET_TD_VM_CALL_INFO */
+            ret = tdx_handle_get_tdvmcall_info(cpu, run);
+            break;
+        case 0x10005: /* TDVMCALL_SERVICE (MigTD migration) */
+            ret = tdx_handle_vmcall_service(cpu, run);
+            break;
+        default:
+            run->tdx.unknown.ret = TDG_VP_VMCALL_SUBFUNC_UNSUPPORTED;
+            ret = 0;
+            break;
+        }
         break;
-    case KVM_EXIT_TDX_SETUP_EVENT_NOTIFY:
-        ret = tdx_handle_setup_event_notify(cpu, run);
-        break;
-    case KVM_EXIT_TDX_GET_TDVMCALL_INFO:
-	ret = tdx_handle_get_tdvmcall_info(cpu, run);
-	break;
     default:
         fprintf(stderr, "KVM: unknown exit reason %d\n", run->exit_reason);
         ret = -1;
