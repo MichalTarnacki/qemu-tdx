@@ -178,9 +178,7 @@ struct kvm_xen_exit {
 #define KVM_EXIT_NOTIFY           37
 #define KVM_EXIT_LOONGARCH_IOCSR  38
 #define KVM_EXIT_MEMORY_FAULT     39
-#define KVM_EXIT_TDX_GET_QUOTE          40
-#define KVM_EXIT_TDX_SETUP_EVENT_NOTIFY 41
-#define KVM_EXIT_TDX_GET_TDVMCALL_INFO  42
+#define KVM_EXIT_TDX              40
 
 /* For KVM_EXIT_INTERNAL_ERROR */
 /* Emulate instruction failed. */
@@ -442,23 +440,31 @@ struct kvm_run {
 			__u64 gpa;
 			__u64 size;
 		} memory_fault;
-		/* KVM_EXIT_TDX_GET_QUOTE */
+		/* KVM_EXIT_TDX */
 		struct {
-			__u64 ret;
-			__u64 gpa;
-			__u64 size;
-		} tdx_get_quote;
-		/* KVM_EXIT_TDX_SETUP_EVENT_NOTIFY */
-		struct {
-			__u64 ret;
-			__u64 vector;
-		} tdx_setup_event_notify;
-		/* KVM_EXIT_TDX_GET_TDVMCALL_INFO */
-		struct {
-			__u64 ret;
-			__u64 leaf;
-			__u64 leaf_output[4];
-		} tdx_get_tdvmcall_info;
+			__u64 flags;
+			__u64 nr;
+			union {
+				struct {
+					__u64 ret;
+					__u64 data[5];
+				} unknown;
+				struct {
+					__u64 ret;
+					__u64 gpa;
+					__u64 size;
+				} get_quote;
+				struct {
+					__u64 ret;
+					__u64 leaf;
+					__u64 r11, r12, r13, r14;
+				} get_tdvmcall_info;
+				struct {
+					__u64 ret;
+					__u64 vector;
+				} setup_event_notify;
+			};
+		} tdx;
 		/* Fix the size of the union. */
 		char padding[256];
 	};

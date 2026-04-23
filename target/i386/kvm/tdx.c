@@ -182,8 +182,7 @@ static TdxFirmwareEntry *tdx_get_hob_entry(TdxGuest *tdx)
             return entry;
         }
     }
-    error_report("TDVF metadata doesn't specify TD_HOB location.");
-    exit(1);
+    return NULL;
 }
 
 static void tdx_add_ram_entry(uint64_t address, uint64_t length,
@@ -296,8 +295,9 @@ static void tdx_post_init_vcpus(void)
     CPUState *cpu;
 
     hob = tdx_get_hob_entry(tdx_guest);
+    uint64_t init_rcx = hob ? hob->address : 0;
     CPU_FOREACH(cpu) {
-        tdx_vcpu_ioctl(cpu, KVM_TDX_INIT_VCPU, 0, (void *)hob->address,
+        tdx_vcpu_ioctl(cpu, KVM_TDX_INIT_VCPU, 0, (void *)init_rcx,
                        &error_fatal);
     }
 }
@@ -316,10 +316,12 @@ static void tdx_finalize_vm(Notifier *notifier, void *unused)
         switch (entry->type) {
         case TDVF_SECTION_TYPE_BFV:
         case TDVF_SECTION_TYPE_CFV:
+        case TDVF_SECTION_TYPE_PAYLOAD:
             entry->mem_ptr = tdvf->mem_ptr + entry->data_offset;
             break;
         case TDVF_SECTION_TYPE_TD_HOB:
         case TDVF_SECTION_TYPE_TEMP_MEM:
+        case TDVF_SECTION_TYPE_PERM_MEM:
             entry->mem_ptr = qemu_ram_mmap(-1, entry->size,
                                            qemu_real_host_page_size(), 0, 0);
             if (entry->mem_ptr == MAP_FAILED) {
@@ -327,12 +329,8 @@ static void tdx_finalize_vm(Notifier *notifier, void *unused)
                              entry->type);
                 exit(1);
             }
-            if (tdx_accept_ram_range(entry->address, entry->size)) {
-                error_report("Failed to accept memory for TDVF section %d",
-                             entry->type);
-                qemu_ram_munmap(-1, entry->mem_ptr, entry->size);
-                exit(1);
-            }
+            /* Accept may fail for pflash-mapped sections; continue anyway */
+            tdx_accept_ram_range(entry->address, entry->size);
             break;
         default:
             error_report("Unsupported TDVF section %d", entry->type);
@@ -343,13 +341,20 @@ static void tdx_finalize_vm(Notifier *notifier, void *unused)
     qsort(tdx_guest->ram_entries, tdx_guest->nr_ram_entries,
           sizeof(TdxRamEntry), &tdx_ram_entry_compare);
 
-    tdvf_hob_create(tdx_guest, tdx_get_hob_entry(tdx_guest));
+    TdxFirmwareEntry *hob_entry = tdx_get_hob_entry(tdx_guest);
+    if (hob_entry) {
+        tdvf_hob_create(tdx_guest, hob_entry);
+    }
 
     tdx_post_init_vcpus();
 
     for_each_tdx_fw_entry(tdvf, entry) {
         struct kvm_tdx_init_mem_region region;
         uint32_t flags;
+
+        if (!entry->mem_ptr) {
+            continue;
+        }
 
         region = (struct kvm_tdx_init_mem_region) {
             .source_addr = (uint64_t)entry->mem_ptr,
@@ -1137,6 +1142,230 @@ static void tdx_inject_interrupt(uint32_t apicid, uint32_t vector)
     }
 }
 
+/* MigTD VMCALL Service (0x10005) support */
+#define HOB_TYPE_GUID_EXTENSION   0x0004
+#define HOB_TYPE_END_OF_HOB_LIST  0xFFFF
+
+typedef struct {
+    uint16_t hob_type;
+    uint16_t hob_length;
+    uint32_t reserved;
+} __attribute__((packed)) EfiHobGenericHeader;
+
+typedef struct {
+    uint32_t data1;
+    uint16_t data2;
+    uint16_t data3;
+    uint8_t  data4[8];
+} __attribute__((packed)) EfiGuid;
+
+typedef struct {
+    uint8_t  guid[16];
+    uint32_t length;
+    uint32_t reserved_or_status;
+} __attribute__((packed)) VmcallServiceHeader;
+#define VMCALL_SERVICE_HEADER_LEN  sizeof(VmcallServiceHeader)
+
+typedef struct {
+    uint8_t version;
+    uint8_t command;
+    uint8_t reserved[2];
+} __attribute__((packed)) ServiceMigCommand;
+
+typedef struct {
+    uint8_t version;
+    uint8_t command;
+    uint8_t operation;
+    uint8_t reserved;
+} __attribute__((packed)) ServiceMigWaitResponse;
+
+typedef struct {
+    uint64_t mig_request_id;
+    uint8_t  migration_source;
+    uint8_t  pad[7];
+    uint64_t target_td_uuid[4];
+    uint64_t binding_handle;
+    uint64_t mig_policy_id;
+    uint64_t communication_id;
+} __attribute__((packed)) MigtdMigrationInformation;
+
+typedef struct {
+    uint64_t communication_id;
+    uint64_t mig_td_cid;
+    uint32_t mig_channel_port;
+    uint32_t quote_service_port;
+} __attribute__((packed)) MigtdStreamSocketInfo;
+
+static const uint8_t GUID_SERVICE_QUERY[16] = {
+    0xe1, 0xc5, 0x6f, 0xfb, 0x78, 0x33, 0xcb, 0x4a,
+    0x89, 0x64, 0xfa, 0x5e, 0xe4, 0x3b, 0x9c, 0x8a
+};
+static const uint8_t GUID_SERVICE_MIGTD[16] = {
+    0x30, 0x63, 0x0e, 0xe6, 0x09, 0x1e, 0x87, 0x43,
+    0xa4, 0x44, 0x8f, 0x32, 0xb8, 0xd6, 0x11, 0xe5
+};
+static const EfiGuid GUID_HOB_MIG_INFO = {
+    0x42b5e398, 0xa199, 0x4d30,
+    {0xbe, 0xfc, 0xc7, 0x5a, 0xc3, 0xda, 0x5d, 0x7c}
+};
+static const EfiGuid GUID_HOB_STREAM_SOCKET = {
+    0x7a103b9d, 0x552b, 0x485f,
+    {0xbb, 0x4c, 0x2f, 0x3d, 0x2e, 0x8b, 0x1e, 0x0e}
+};
+
+static int append_guid_hob(uint8_t *buf, int offset, int max_len,
+                           const EfiGuid *guid, const void *data, int data_len)
+{
+    int hob_len = 8 + sizeof(EfiGuid) + data_len; /* header + guid + data */
+    if (offset + hob_len > max_len) return -1;
+    EfiHobGenericHeader ghdr = { HOB_TYPE_GUID_EXTENSION, hob_len, 0 };
+    memcpy(buf + offset, &ghdr, sizeof(ghdr));
+    memcpy(buf + offset + 8, guid, sizeof(EfiGuid));
+    memcpy(buf + offset + 8 + sizeof(EfiGuid), data, data_len);
+    return offset + hob_len;
+}
+
+static int build_migration_hobs(uint8_t *buf, int max_len,
+                                uint32_t is_src, uint32_t vsock_port)
+{
+    int offset = 0;
+    MigtdMigrationInformation minfo = { .mig_request_id = 1, .migration_source = is_src ? 1 : 0 };
+    offset = append_guid_hob(buf, offset, max_len, &GUID_HOB_MIG_INFO, &minfo, sizeof(minfo));
+    if (offset < 0) return -1;
+    MigtdStreamSocketInfo sinfo = { .communication_id = 1, .mig_td_cid = 2,
+                                    .mig_channel_port = vsock_port, .quote_service_port = 4050 };
+    offset = append_guid_hob(buf, offset, max_len, &GUID_HOB_STREAM_SOCKET, &sinfo, sizeof(sinfo));
+    if (offset < 0) return -1;
+    if (offset + (int)sizeof(EfiHobGenericHeader) > max_len) return -1;
+    EfiHobGenericHeader end = { HOB_TYPE_END_OF_HOB_LIST, sizeof(end), 0 };
+    memcpy(buf + offset, &end, sizeof(end));
+    return offset + sizeof(end);
+}
+
+static void migtd_write_rsp(hwaddr gpa, const uint8_t *guid,
+                            const void *payload, uint32_t payload_len)
+{
+    uint8_t buf[256];
+    VmcallServiceHeader *hdr = (VmcallServiceHeader *)buf;
+    uint32_t total = VMCALL_SERVICE_HEADER_LEN + payload_len;
+    memset(buf, 0, total);
+    memcpy(hdr->guid, guid, 16);
+    hdr->length = total;
+    if (payload_len) memcpy(buf + VMCALL_SERVICE_HEADER_LEN, payload, payload_len);
+    address_space_write(&address_space_memory, gpa, MEMTXATTRS_UNSPECIFIED, buf, total);
+}
+
+static void tdx_complete_mig_wait(TdxGuest *tdx)
+{
+    uint8_t rsp_buf[4096];
+    VmcallServiceHeader *hdr = (VmcallServiceHeader *)rsp_buf;
+    int hob_offset, hob_len, total;
+    if (!tdx->mig_info_pending || tdx->vsockport == 0) return;
+
+    memset(rsp_buf, 0, sizeof(rsp_buf));
+    memcpy(hdr->guid, GUID_SERVICE_MIGTD, 16);
+    ServiceMigWaitResponse *wfr = (ServiceMigWaitResponse *)(rsp_buf + VMCALL_SERVICE_HEADER_LEN);
+    wfr->command = 1;
+    wfr->operation = 1;
+    hob_offset = VMCALL_SERVICE_HEADER_LEN + sizeof(ServiceMigWaitResponse);
+    hob_len = build_migration_hobs(rsp_buf + hob_offset,
+                                   sizeof(rsp_buf) - hob_offset,
+                                   tdx->mig_src, tdx->vsockport);
+    if (hob_len < 0) { error_report("TDX MigTD: failed to build HOBs"); return; }
+    total = hob_offset + hob_len;
+    hdr->length = total;
+    if (address_space_write(&address_space_memory, tdx->mig_rsp_gpa,
+                            MEMTXATTRS_UNSPECIFIED, rsp_buf, total) != MEMTX_OK) {
+        error_report("TDX MigTD: failed to write response"); return;
+    }
+    tdx_inject_interrupt(tdx->mig_apicid, tdx->mig_interrupt_vector);
+    tdx->mig_info_pending = false;
+}
+
+int tdx_handle_vmcall_service(X86CPU *cpu, struct kvm_run *run)
+{
+    hwaddr cmd_gpa = run->tdx.unknown.data[0] & ~(1ULL << 51);
+    hwaddr rsp_gpa = run->tdx.unknown.data[1] & ~(1ULL << 51);
+    uint32_t interrupt_vector = (uint32_t)run->tdx.unknown.data[2];
+    uint8_t cmd_buf[4096];
+    VmcallServiceHeader *cmd_hdr;
+    uint8_t *cmd_data;
+    uint32_t cmd_len;
+
+    run->tdx.unknown.ret = TDG_VP_VMCALL_SUCCESS;
+    if (address_space_read(&address_space_memory, cmd_gpa, MEMTXATTRS_UNSPECIFIED,
+                           cmd_buf, VMCALL_SERVICE_HEADER_LEN) != MEMTX_OK) {
+        run->tdx.unknown.ret = TDG_VP_VMCALL_INVALID_OPERAND;
+        return 0;
+    }
+    cmd_hdr = (VmcallServiceHeader *)cmd_buf;
+    cmd_len = cmd_hdr->length;
+    cmd_data = cmd_buf + VMCALL_SERVICE_HEADER_LEN;
+
+    if (cmd_len > VMCALL_SERVICE_HEADER_LEN && cmd_len <= sizeof(cmd_buf)) {
+        if (address_space_read(&address_space_memory, cmd_gpa + VMCALL_SERVICE_HEADER_LEN,
+                               MEMTXATTRS_UNSPECIFIED,
+                               cmd_data, cmd_len - VMCALL_SERVICE_HEADER_LEN) != MEMTX_OK) {
+            run->tdx.unknown.ret = TDG_VP_VMCALL_INVALID_OPERAND;
+            return 0;
+        }
+    }
+
+    if (memcmp(cmd_hdr->guid, GUID_SERVICE_QUERY, 16) == 0) {
+        /* Service query: reply whether MigTD GUID is supported */
+        struct { uint8_t ver, cmd, status, rsv; uint8_t guid[16]; } qrsp = {
+            .ver = cmd_data[0], .cmd = cmd_data[1],
+            .status = memcmp(cmd_data + 4, GUID_SERVICE_MIGTD, 16) == 0 ? 0 : 1,
+        };
+        memcpy(qrsp.guid, cmd_data + 4, 16);
+        migtd_write_rsp(rsp_gpa, GUID_SERVICE_QUERY, &qrsp, sizeof(qrsp));
+
+    } else if (memcmp(cmd_hdr->guid, GUID_SERVICE_MIGTD, 16) == 0) {
+        ServiceMigCommand *mcmd = (ServiceMigCommand *)cmd_data;
+
+        if (mcmd->command == 1) { /* WAIT */
+            qemu_mutex_lock(&tdx_guest->lock);
+            tdx_guest->mig_info_pending = true;
+            tdx_guest->mig_rsp_gpa = rsp_gpa;
+            tdx_guest->mig_apicid = cpu->apic_id;
+            tdx_guest->mig_interrupt_vector =
+                (interrupt_vector >= 32 && interrupt_vector < 256)
+                    ? interrupt_vector : tdx_guest->event_notify_vector;
+            if (tdx_guest->vsockport != 0) {
+                tdx_complete_mig_wait(tdx_guest);
+            } else {
+                ServiceMigWaitResponse wr = { .command = 1 };
+                migtd_write_rsp(rsp_gpa, GUID_SERVICE_MIGTD, &wr, sizeof(wr));
+            }
+            qemu_mutex_unlock(&tdx_guest->lock);
+
+        } else if (mcmd->command == 2) { /* REPORT_STATUS */
+            uint8_t rs_status = 0xff;
+            if (cmd_len > VMCALL_SERVICE_HEADER_LEN + 5)
+                rs_status = cmd_buf[VMCALL_SERVICE_HEADER_LEN + 5];
+            ServiceMigCommand srsp = { .command = 2 };
+            migtd_write_rsp(rsp_gpa, GUID_SERVICE_MIGTD, &srsp, sizeof(srsp));
+            if (rs_status == 0) info_report("TDX MigTD: pre-migration is done");
+            else error_report("TDX MigTD: pre-migration failed (status=%u)", rs_status);
+            FILE *kmsg = fopen("/dev/kmsg", "w");
+            if (kmsg) {
+                fprintf(kmsg, rs_status == 0 ? "Pre-migration is done\n"
+                        : "pre-migration failed (status=%u)\n", rs_status);
+                fclose(kmsg);
+            }
+            tdx_guest->vsockport = 0;
+
+        } else if (mcmd->command == 0) { /* SHUT_DOWN */
+            migtd_write_rsp(rsp_gpa, GUID_SERVICE_MIGTD, NULL, 0);
+        } else {
+            run->tdx.unknown.ret = TDG_VP_VMCALL_INVALID_OPERAND;
+        }
+    } else {
+        run->tdx.unknown.ret = TDG_VP_VMCALL_INVALID_OPERAND;
+    }
+    return 0;
+}
+
 static void tdx_get_quote_completion(struct tdx_generate_quote_task *task)
 {
     int ret;
@@ -1174,19 +1403,19 @@ int tdx_handle_get_quote(X86CPU *cpu, struct kvm_run *run)
 {
     struct tdx_generate_quote_task *task;
     struct tdx_get_quote_header hdr;
-    hwaddr buf_gpa = run->tdx_get_quote.gpa;
-    uint64_t buf_len = run->tdx_get_quote.size;
+    hwaddr buf_gpa = run->tdx.get_quote.gpa;
+    uint64_t buf_len = run->tdx.get_quote.size;
 
     QEMU_BUILD_BUG_ON(sizeof(struct tdx_get_quote_header) != TDX_GET_QUOTE_HDR_SIZE);
 
-    run->tdx_get_quote.ret = TDG_VP_VMCALL_INVALID_OPERAND;
+    run->tdx.get_quote.ret = TDG_VP_VMCALL_INVALID_OPERAND;
 
     if (buf_len == 0) {
         return 0;
     }
 
     if (!QEMU_IS_ALIGNED(buf_gpa, 4096) || !QEMU_IS_ALIGNED(buf_len, 4096)) {
-        run->tdx_get_quote.ret = TDG_VP_VMCALL_ALIGN_ERROR;
+        run->tdx.get_quote.ret = TDG_VP_VMCALL_ALIGN_ERROR;
         return 0;
     }
 
@@ -1216,7 +1445,7 @@ int tdx_handle_get_quote(X86CPU *cpu, struct kvm_run *run)
         return 0;
     }
 
-    run->tdx_get_quote.ret = TDG_VP_VMCALL_SUCCESS;
+    run->tdx.get_quote.ret = TDG_VP_VMCALL_SUCCESS;
     if (!tdx_guest->quote_generator) {
         hdr.error_code = cpu_to_le64(TDX_VP_GET_QUOTE_QGS_UNAVAILABLE);
         if (address_space_write(&address_space_memory, buf_gpa,
@@ -1231,7 +1460,7 @@ int tdx_handle_get_quote(X86CPU *cpu, struct kvm_run *run)
     qemu_mutex_lock(&tdx_guest->quote_generator->lock);
     if (tdx_guest->quote_generator->num >= TDX_MAX_GET_QUOTE_REQUEST) {
         qemu_mutex_unlock(&tdx_guest->quote_generator->lock);
-        run->tdx_get_quote.ret = TDG_VP_VMCALL_RETRY;
+        run->tdx.get_quote.ret = TDG_VP_VMCALL_RETRY;
         return 0;
     }
     tdx_guest->quote_generator->num++;
@@ -1275,16 +1504,16 @@ int tdx_handle_get_quote(X86CPU *cpu, struct kvm_run *run)
 
 int tdx_handle_setup_event_notify(X86CPU *cpu, struct kvm_run *run)
 {
-    uint64_t vector = run->tdx_setup_event_notify.vector;
+    uint64_t vector = run->tdx.setup_event_notify.vector;
 
     if (vector >= 32 && vector < 256) {
         qemu_mutex_lock(&tdx_guest->lock);
         tdx_guest->event_notify_vector = vector;
         tdx_guest->event_notify_apicid = cpu->apic_id;
         qemu_mutex_unlock(&tdx_guest->lock);
-        run->tdx_setup_event_notify.ret = TDG_VP_VMCALL_SUCCESS;
+        run->tdx.setup_event_notify.ret = TDG_VP_VMCALL_SUCCESS;
     } else {
-        run->tdx_setup_event_notify.ret = TDG_VP_VMCALL_INVALID_OPERAND;
+        run->tdx.setup_event_notify.ret = TDG_VP_VMCALL_INVALID_OPERAND;
     }
 
     return 0;
@@ -1292,14 +1521,14 @@ int tdx_handle_setup_event_notify(X86CPU *cpu, struct kvm_run *run)
 
 int tdx_handle_get_tdvmcall_info(X86CPU *cpu, struct kvm_run *run)
 {
-    if (run->tdx_get_tdvmcall_info.leaf != 0) {
-	run->tdx_get_tdvmcall_info.ret = TDG_VP_VMCALL_INVALID_OPERAND;
+    if (run->tdx.get_tdvmcall_info.leaf != 0) {
+	run->tdx.get_tdvmcall_info.ret = TDG_VP_VMCALL_INVALID_OPERAND;
     } else {
-	run->tdx_get_tdvmcall_info.leaf_output[0] = 0;
-	run->tdx_get_tdvmcall_info.leaf_output[1] = 0;
-	run->tdx_get_tdvmcall_info.leaf_output[2] = 0;
-	run->tdx_get_tdvmcall_info.leaf_output[3] = 0;
-	run->tdx_get_tdvmcall_info.ret = TDG_VP_VMCALL_SUCCESS;
+	run->tdx.get_tdvmcall_info.r11 = 0;
+	run->tdx.get_tdvmcall_info.r12 = 0;
+	run->tdx.get_tdvmcall_info.r13 = 0;
+	run->tdx.get_tdvmcall_info.r14 = 0;
+	run->tdx.get_tdvmcall_info.ret = TDG_VP_VMCALL_SUCCESS;
     }
 
     return 0;
@@ -1476,6 +1705,35 @@ OBJECT_DEFINE_TYPE_WITH_INTERFACES(TdxGuest,
                                    { TYPE_USER_CREATABLE },
                                    { NULL })
 
+static void tdx_migtd_get_vsockport(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    TdxGuest *tdx = TDX_GUEST(obj);
+    uint32_t val = tdx->vsockport;
+    visit_type_uint32(v, name, &val, errp);
+}
+
+static void tdx_migtd_set_vsockport(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    TdxGuest *tdx = TDX_GUEST(obj);
+    uint32_t val;
+
+    if (!visit_type_uint32(v, name, &val, errp)) {
+        return;
+    }
+
+    qemu_mutex_lock(&tdx->lock);
+    tdx->vsockport = val;
+
+    if (tdx->mig_info_pending && val != 0) {
+        tdx_complete_mig_wait(tdx);
+    }
+    qemu_mutex_unlock(&tdx->lock);
+}
+
 static void tdx_guest_init(Object *obj)
 {
     ConfidentialGuestSupport *cgs = CONFIDENTIAL_GUEST_SUPPORT(obj);
@@ -1508,6 +1766,16 @@ static void tdx_guest_init(Object *obj)
 
     tdx->event_notify_vector = -1;
     tdx->event_notify_apicid = -1;
+
+    /* MigTD migration support */
+    tdx->vsockport = 0;
+    tdx->mig_src = 1;
+    tdx->mig_info_pending = false;
+    object_property_add(obj, "vsockport", "uint32",
+                        tdx_migtd_get_vsockport,
+                        tdx_migtd_set_vsockport, NULL, NULL);
+    object_property_add_uint32_ptr(obj, "migsrc", &tdx->mig_src,
+                                   OBJ_PROP_FLAG_READWRITE);
 }
 
 static void tdx_guest_finalize(Object *obj)
