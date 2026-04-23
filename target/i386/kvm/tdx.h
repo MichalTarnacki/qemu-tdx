@@ -28,6 +28,7 @@ typedef struct TdxGuestClass {
 #define TDG_VP_VMCALL_INVALID_OPERAND   0x8000000000000000ULL
 #define TDG_VP_VMCALL_GPA_INUSE         0x8000000000000001ULL
 #define TDG_VP_VMCALL_ALIGN_ERROR       0x8000000000000002ULL
+#define TDG_VP_VMCALL_SUBFUNC_UNSUPPORTED 0x8000000000000004ULL
 
 enum TdxRamType {
     TDX_RAM_UNACCEPTED,
@@ -64,6 +65,14 @@ typedef struct TdxGuest {
     /* runtime state */
     uint32_t event_notify_vector;
     uint32_t event_notify_apicid;
+
+    /* MigTD migration support */
+    uint32_t vsockport;
+    uint32_t mig_src;              /* 1=source, 0=destination */
+    bool mig_info_pending;          /* wait_for_request is pending */
+    uint32_t mig_apicid;           /* APIC ID of the waiting vCPU */
+    uint32_t mig_interrupt_vector; /* interrupt vector for notification */
+    hwaddr mig_rsp_gpa;            /* response buffer GPA */
 } TdxGuest;
 
 #ifdef CONFIG_TDX
@@ -79,5 +88,6 @@ int tdx_handle_report_fatal_error(X86CPU *cpu, struct kvm_run *run);
 int tdx_handle_get_quote(X86CPU *cpu, struct kvm_run *run);
 int tdx_handle_setup_event_notify(X86CPU *cpu, struct kvm_run *run);
 int tdx_handle_get_tdvmcall_info(X86CPU *cpu, struct kvm_run *run);
+int tdx_handle_vmcall_service(X86CPU *cpu, struct kvm_run *run);
 
 #endif /* QEMU_I386_TDX_H */

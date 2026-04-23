@@ -116,6 +116,7 @@ static int tdvf_parse_and_check_section_entry(const TdvfSectionEntry *src,
     switch (entry->type) {
     case TDVF_SECTION_TYPE_BFV:
     case TDVF_SECTION_TYPE_CFV:
+    case TDVF_SECTION_TYPE_PAYLOAD:
         /* The sections that must be copied from firmware image to TD memory */
         if (entry->data_len == 0) {
             error_report("%d section with RawDataSize == 0", entry->type);
@@ -124,6 +125,7 @@ static int tdvf_parse_and_check_section_entry(const TdvfSectionEntry *src,
         break;
     case TDVF_SECTION_TYPE_TD_HOB:
     case TDVF_SECTION_TYPE_TEMP_MEM:
+    case TDVF_SECTION_TYPE_PERM_MEM:
         /* The sections that no need to be copied from firmware image */
         if (entry->data_len != 0) {
             error_report("%d section with RawDataSize 0x%x != 0",
